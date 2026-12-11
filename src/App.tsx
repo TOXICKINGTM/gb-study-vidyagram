@@ -723,6 +723,7 @@ export default function App() {
           <CourseView
             batch={activeBatch}
             userId={session?.userId}
+            sessionId={session?.sessionId}
             onBackToHome={handleBackToHome}
             onPlayVideo={handlePlayVideo}
             onOpenPdf={(url, title) => setActivePdf({ url, title })}
@@ -839,7 +840,9 @@ export default function App() {
           courseId={activeVideo.item.course_id || activeBatch.id}
           videoId={activeVideo.item.id}
           userId={session?.userId}
+          sessionId={session?.sessionId}
           videoTitle={activeVideo.item.Title || activeVideo.item.title}
+          fallbackPdfUrl={activeVideo.item.pdf_link || activeVideo.item.class_pdfs?.[0]?.pdf_link}
           onClose={() => setActiveVideo(null)}
           onOpenPdf={(url, title) => setActivePdf({ url, title })}
           onNextVideo={handleNextVideo}
@@ -854,6 +857,7 @@ export default function App() {
         <PdfViewerModal
           pdfUrl={activePdf.url}
           pdfTitle={activePdf.title}
+          sessionId={session?.sessionId}
           onClose={() => setActivePdf(null)}
         />
       )}

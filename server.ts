@@ -23,8 +23,11 @@ app.use((_req, res, next) => {
 
 const cache = new Map<string, { time: number; data: unknown }>();
 const classMetaCache = new Map<string, { title: string; ytUrl: string; pdfUrl: string }>();
+const expiredCourseMap = new Map<string, number>();
+const resolvedCourseAliases = new Map<string, string[]>();
 const CACHE_TTL = 1000 * 60 * 30; // 30 mins
 const VIDEO_CACHE_TTL = 1000 * 60 * 10; // 10 mins for signed stream URLs
+const EXPIRED_COURSE_TTL = 1000 * 60 * 15; // 15 mins before retrying a 401 course token
 
 const UPSTREAM_BASE = 'https://vidyagram.studybeepro.site';
 const DEFAULT_USER_ID = '6ad040f0194fc7878e76a090';
@@ -34,6 +37,93 @@ const UPSTREAM_HEADERS = {
   'Referer': `${UPSTREAM_BASE}/`,
   'Accept': 'application/json, text/plain, */*'
 };
+
+const COURSE_FALLBACK_PRIORITIES: Record<string, string[]> = {
+  // Railway Station Master 2026-27 Target Batch -> Railway Group D, Vande Bharat, Maths VOD, Prahar 4.0, Mains Capsule
+  '6ae53b691715d599260b860b': [
+    '6ae53b691715d599260b8607',
+    '6ad5fa6d308a95d039c36eb0',
+    '6afad7395a29af4b0e6b5368',
+    '6ad5fa04308a95d039c33fb8',
+    '6ad5fa4c308a95d039c360fe',
+    '6ad5f983308a95d039c2f175',
+    '6ad5faa0308a95d039c38b1f',
+    '6ad5faa0308a95d039c38bf5',
+    '6af60685ffad9f2e8208e587'
+  ],
+  // Prahar 2.0 Combo Batch
+  '6af226e8575079017e4f82b5': [
+    '6af226f677293308179d84d1',
+    '6ad5faa0308a95d039c38b1f',
+    '6ad5fa05308a95d039c346d7',
+    '6ad5fa87308a95d039c3810f',
+    '6ad5fa88308a95d039c381d9',
+    '6ad5f9ea308a95d039c33b8c'
+  ],
+  // Champions 3.0 Maths Special
+  '6ad5fa17308a95d039c34fcd': [
+    '6ad5fa87308a95d039c3810f',
+    '6ad5faa0308a95d039c38bf5',
+    '6ad5f9ce308a95d039c32feb',
+    '6ad5f983308a95d039c2f175',
+    '6ad5fa4c308a95d039c360fe',
+    '6ad5faa0308a95d039c38b1f'
+  ],
+  // English Special 2.0
+  '6ad5fa18308a95d039c350bc': [
+    '6ad5fa88308a95d039c381d9',
+    '6ad5faa1308a95d039c38c28',
+    '6af18cb713080deefdb7153a',
+    '6ad5f9d1308a95d039c3313f',
+    '6ad5faa0308a95d039c38b1f'
+  ],
+  // Science Special 2.0
+  '6ad5fc155d6ddda93f0f52ec': [
+    '6ad5f9ea308a95d039c33b8c',
+    '6ad5fa7c308a95d039c379ba',
+    '6ad5fa90308a95d039c383fc',
+    '6ad5faa0308a95d039c38b1f'
+  ],
+  // UPSSSC PET 2026
+  '6ad5fa85308a95d039c37e3c': [
+    '6ae1a20e6ad5394897821878',
+    '6ad5fa61308a95d039c36703',
+    '6ad5faa0308a95d039c38b1f'
+  ],
+  // Lucent Bihar Exams
+  '6af171815b0976f84de7a553': [
+    '6ad5faa3308a95d039c38ccc',
+    '6ad5faa0308a95d039c38b1f',
+    '6ae53b691715d599260b8607'
+  ]
+};
+
+function isCourseMarkedExpired(courseId: string): boolean {
+  const ts = expiredCourseMap.get(courseId);
+  if (!ts) return false;
+  if (Date.now() - ts > EXPIRED_COURSE_TTL) {
+    expiredCourseMap.delete(courseId);
+    return false;
+  }
+  return true;
+}
+
+function recordWorkingAlias(primaryCourseId: string, workingCourseId: string) {
+  if (!primaryCourseId || !workingCourseId || primaryCourseId === workingCourseId) return;
+  const current = resolvedCourseAliases.get(primaryCourseId) || [];
+  const next = [workingCourseId, ...current.filter((id) => id !== workingCourseId)].slice(0, 12);
+  resolvedCourseAliases.set(primaryCourseId, next);
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 8000): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function wrapImgProxy(url?: string): string {
   const u = String(url || '').trim();
@@ -1782,9 +1872,11 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
       classMetaCache.set(`${clsCourseId}_${videoId}`, meta);
       classMetaCache.set(`${courseId}_${videoId}`, meta);
 
+      const streamStatus = String(cls.streamStatus || '').toLowerCase();
       const isUpcoming =
-        cls.streamStatus === 'upcoming' ||
+        streamStatus === 'upcoming' ||
         (cls.hasPlayback === false && !isYt && !ytRaw);
+      const isLiveNow = !isUpcoming && streamStatus === 'live';
 
       items.push({
         id: videoId,
@@ -1801,7 +1893,7 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
         teacherName: cls.teacherName || '',
         pdf_link: firstPdfUrl,
         class_pdfs: attachedPdfs,
-        live_status: isUpcoming ? 2 : 0
+        live_status: isLiveNow ? 1 : isUpcoming ? 2 : 0
       });
     }
 
@@ -1996,8 +2088,8 @@ app.get('/api/course_extras', async (req: Request, res: Response) => {
       });
 
       const streamStatus = String(cls.streamStatus || '').toLowerCase();
-      const isLiveNow = Boolean(cls.isLive) || streamStatus === 'live';
       const isUpcoming = streamStatus === 'upcoming' || (cls.hasPlayback === false && !isYt && !ytRaw);
+      const isLiveNow = !isUpcoming && streamStatus === 'live';
 
       const dateStr = String(cls.startDate || cls.addedAt || cls.classCreatedAt || '');
       const sortTs = dateStr ? new Date(dateStr).getTime() || 0 : 0;
@@ -2055,15 +2147,125 @@ app.get('/api/course_extras', async (req: Request, res: Response) => {
   }
 });
 
-// API: Video Details & Stream URL resolution
-app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Request, res: Response) => {
-  const rawCourseId = req.query.course_id as string;
-  const videoId = req.query.video_id as string;
+function buildCandidateCoursePools(
+  primaryCourseId: string,
+  rawCourseId?: string
+): { priorityIds: string[]; catalogIds: string[] } {
+  const exclude = new Set<string>([primaryCourseId]);
+  if (rawCourseId) exclude.add(rawCourseId);
 
-  if (!rawCourseId || !videoId) {
-    return res.status(400).json({ error: 'course_id and video_id are required' });
+  const prioritySet = new Set<string>();
+  const addPriority = (cid?: string) => {
+    const clean = String(cid || '').trim();
+    if (!clean || exclude.has(clean) || isCourseMarkedExpired(clean)) return;
+    prioritySet.add(clean);
+  };
+
+  for (const alias of resolvedCourseAliases.get(primaryCourseId) || []) addPriority(alias);
+  if (rawCourseId) {
+    for (const alias of resolvedCourseAliases.get(rawCourseId) || []) addPriority(alias);
+  }
+  for (const cid of COURSE_FALLBACK_PRIORITIES[primaryCourseId] || []) addPriority(cid);
+  for (const cid of COMBO_SUB_BATCH_MAP[primaryCourseId] || []) addPriority(cid);
+
+  // Also add general high-coverage working courses to priority tier
+  const generalFallbacks = [
+    '6ae53b691715d599260b8607',
+    '6ad5fa4c308a95d039c360fe',
+    '6ad5f983308a95d039c2f175',
+    '6ad5faa0308a95d039c38b1f',
+    '6af226f677293308179d84d1',
+    '6ad5faa0308a95d039c38bf5',
+    '6af60685ffad9f2e8208e587'
+  ];
+  for (const cid of generalFallbacks) addPriority(cid);
+
+  const catalogIds: string[] = [];
+  const { newList } = readPublicBatchesFile();
+  for (const b of newList) {
+    const cid = String(b.id || '').trim();
+    if (!/^[a-f0-9]{24}$/i.test(cid)) continue;
+    if (exclude.has(cid) || prioritySet.has(cid) || isCourseMarkedExpired(cid)) continue;
+    catalogIds.push(cid);
   }
 
+  return {
+    priorityIds: Array.from(prioritySet),
+    catalogIds
+  };
+}
+
+interface UpstreamPlayJson {
+  state?: number;
+  msg?: string;
+  title?: string;
+  name?: string;
+  fileName?: string;
+  url?: string;
+  streamUrl?: string;
+  stream_url?: string;
+  hlsUrl?: string;
+  playbackUrl?: string;
+  videoUrl?: string;
+  data?: {
+    url?: string;
+    title?: string;
+    name?: string;
+    fileName?: string;
+    videoUrl?: string;
+    hlsUrl?: string;
+    playbackUrl?: string;
+    streamUrl?: string;
+    stream_url?: string;
+  };
+}
+
+function extractStreamUrlFromPlayJson(json?: UpstreamPlayJson | null): string {
+  if (!json) return '';
+  return String(
+    json.data?.url ||
+      json.data?.hlsUrl ||
+      json.data?.playbackUrl ||
+      json.data?.videoUrl ||
+      json.data?.streamUrl ||
+      json.data?.stream_url ||
+      json.url ||
+      json.hlsUrl ||
+      json.playbackUrl ||
+      json.videoUrl ||
+      json.streamUrl ||
+      json.stream_url ||
+      ''
+  ).trim();
+}
+
+function buildPlayHeadersAndParams(session: SessionRecord | null): {
+  headers: Record<string, string>;
+  extraParams: Record<string, string>;
+} {
+  const headers: Record<string, string> = { ...UPSTREAM_HEADERS };
+  const extraParams: Record<string, string> = {};
+  if (session?.token) {
+    headers['X-Auth-Token'] = session.token;
+    headers['Authorization'] = `Bearer ${session.token}`;
+    extraParams.token = session.token;
+  }
+  if (session?.userId && /^[a-f0-9]{24}$/i.test(session.userId)) {
+    extraParams.user_id = session.userId;
+  }
+  return { headers, extraParams };
+}
+
+// API: Video Details & Stream URL resolution
+app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Request, res: Response) => {
+  const rawCourseId = String(req.query.course_id || '').trim();
+  const videoId = String(req.query.video_id || '').trim();
+
+  if (!rawCourseId || !videoId) {
+    return res.status(400).json({ success: false, error: 'course_id and video_id are required' });
+  }
+
+  const session = resolveSessionFromReq(req);
   const courseId = await resolveCourseId(rawCourseId);
   const cacheKey = `video_${courseId}_${videoId}`;
   const cached = cache.get(cacheKey);
@@ -2091,71 +2293,90 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
   }
 
   try {
-    const tryPlayPhp = async (cid: string) => {
-      const targetUrl = `${UPSTREAM_BASE}/play.php?course_id=${encodeURIComponent(cid)}&video_id=${encodeURIComponent(videoId)}`;
-      const r = await fetch(targetUrl, { headers: UPSTREAM_HEADERS });
-      if (!r.ok) return { ok: false as const, status: r.status, json: null };
-      const j = (await r.json().catch(() => null)) as {
-        state?: number;
-        msg?: string;
-        title?: string;
-        name?: string;
-        url?: string;
-        streamUrl?: string;
-        stream_url?: string;
-        hlsUrl?: string;
-        playbackUrl?: string;
-        videoUrl?: string;
-        data?: {
-          url?: string;
-          title?: string;
-          name?: string;
-          videoUrl?: string;
-          hlsUrl?: string;
-          playbackUrl?: string;
-          streamUrl?: string;
-          stream_url?: string;
-        };
-      } | null;
-      return { ok: true as const, status: r.status, json: j };
+    const tryPlayPhp = async (cid: string, useSessionAuth = false) => {
+      const params = new URLSearchParams({
+        course_id: cid,
+        video_id: videoId
+      });
+      let headers: Record<string, string> = { ...UPSTREAM_HEADERS };
+      if (useSessionAuth && session) {
+        const auth = buildPlayHeadersAndParams(session);
+        headers = auth.headers;
+        for (const [k, v] of Object.entries(auth.extraParams)) {
+          params.set(k, v);
+        }
+      }
+      const targetUrl = `${UPSTREAM_BASE}/play.php?${params.toString()}`;
+      const r = await fetchWithTimeout(targetUrl, { headers }, 8000);
+      const j = (await r.json().catch(() => null)) as UpstreamPlayJson | null;
+      if (r.status === 401 || j?.state === 401) {
+        if (!useSessionAuth) {
+          expiredCourseMap.set(cid, Date.now());
+        }
+      }
+      const streamUrl = r.ok && (!j?.state || j.state === 200) ? extractStreamUrlFromPlayJson(j) : '';
+      return {
+        ok: Boolean(streamUrl),
+        status: j?.state || r.status,
+        msg: j?.msg || '',
+        json: j,
+        streamUrl,
+        courseId: cid
+      };
     };
 
-    let attempt = await tryPlayPhp(courseId);
-    if ((!attempt.ok || !attempt.json || (attempt.json.state && attempt.json.state !== 200)) && rawCourseId !== courseId) {
-      attempt = await tryPlayPhp(rawCourseId);
+    let winning = await tryPlayPhp(courseId, Boolean(session?.token));
+    if (!winning.ok && session?.token) {
+      winning = await tryPlayPhp(courseId, false);
+    }
+    if (!winning.ok && rawCourseId !== courseId) {
+      const alt = await tryPlayPhp(rawCourseId, false);
+      if (alt.ok) winning = alt;
     }
 
-    if (!attempt.ok || !attempt.json) {
-      throw new Error(`Upstream returned ${attempt.status}`);
+    // Fallback to sibling/working courses when primary course returned 401/403/404
+    if (!winning.ok && (winning.status === 401 || winning.status === 403 || winning.status === 404 || winning.status === 0)) {
+      const { priorityIds, catalogIds } = buildCandidateCoursePools(courseId, rawCourseId);
+      const probeInBatches = async (ids: string[], batchSize: number) => {
+        for (let i = 0; i < ids.length; i += batchSize) {
+          const chunk = ids.slice(i, i + batchSize);
+          const results = await Promise.all(
+            chunk.map((cid) => tryPlayPhp(cid, false).catch(() => null))
+          );
+          const hit = results.find((r) => r && r.ok);
+          if (hit) return hit;
+        }
+        return null;
+      };
+
+      const priorityHit = await probeInBatches(priorityIds, 5);
+      if (priorityHit) {
+        winning = priorityHit;
+      } else {
+        const catalogHit = await probeInBatches(catalogIds, 8);
+        if (catalogHit) {
+          winning = catalogHit;
+        }
+      }
     }
 
-    const json = attempt.json;
-    if (json.state && json.state !== 200) {
-      throw new Error(json.msg || `Video stream unavailable (${json.state})`);
+    if (!winning.ok || !winning.streamUrl) {
+      const errStatus = winning.status === 401 || winning.status === 403 || winning.status === 404 ? winning.status : 502;
+      const errMsg =
+        winning.status === 401
+          ? 'Upstream token expired for this batch and no mirror stream was found. Sign in with an enrolled Vidyagram account or try another lecture.'
+          : winning.msg || `Upstream returned ${winning.status || 'error'}`;
+      return res.status(errStatus).json({ success: false, error: errMsg });
     }
 
-    const streamUrl = String(
-      json.data?.url ||
-        json.data?.hlsUrl ||
-        json.data?.playbackUrl ||
-        json.data?.videoUrl ||
-        json.data?.streamUrl ||
-        json.data?.stream_url ||
-        json.url ||
-        json.hlsUrl ||
-        json.playbackUrl ||
-        json.videoUrl ||
-        json.streamUrl ||
-        json.stream_url ||
-        ''
-    ).trim();
-
-    if (!streamUrl) {
-      throw new Error('Video stream URL not found');
+    if (winning.courseId !== courseId) {
+      recordWorkingAlias(courseId, winning.courseId);
     }
 
+    const streamUrl = winning.streamUrl;
+    const json = winning.json;
     const ytId = /youtube\.com|youtu\.be/i.test(streamUrl) ? extractYoutubeId(streamUrl) : '';
-    const title = meta?.title || json.data?.title || json.title || json.data?.name || json.name || 'Lecture Video';
+    const title = meta?.title || json?.data?.title || json?.title || json?.data?.name || json?.name || 'Lecture Video';
 
     const payload = ytId
       ? {
@@ -2223,12 +2444,14 @@ app.get('/api/img_proxy', async (req: Request, res: Response) => {
   }
 });
 
-// API: Proxy PDF / Notes (resolves play.php?type=pdf JSON -> signed CDN PDF binary)
+// API: Proxy PDF / Notes (resolves play.php?type=pdf JSON -> signed CDN PDF binary with sibling fallback)
 app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
-  const rawUrl = req.query.url as string;
+  const rawUrl = String(req.query.url || '').trim();
   if (!rawUrl) {
-    return res.status(400).send('Missing url parameter');
+    return res.status(400).json({ error: 'Missing url parameter' });
   }
+
+  const session = resolveSessionFromReq(req);
 
   try {
     let targetPdfUrl = rawUrl;
@@ -2236,34 +2459,136 @@ app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
 
     // If URL is a Vidyagram play.php?type=pdf resolver, resolve the signed CDN PDF URL first
     if (rawUrl.includes('play.php') && rawUrl.includes('type=pdf')) {
-      const resolveRes = await fetch(rawUrl, { headers: UPSTREAM_HEADERS });
-      if (!resolveRes.ok) {
-        return res.status(resolveRes.status).send(`Failed to resolve PDF: ${resolveRes.statusText}`);
-      }
-      const resolveJson = (await resolveRes.json()) as {
-        state?: number;
-        msg?: string;
-        url?: string;
-        fileName?: string;
-        data?: { url?: string; fileName?: string };
+      const parsedPlay = new URL(rawUrl, UPSTREAM_BASE);
+      const rawCourseId = parsedPlay.searchParams.get('course_id') || '';
+      const classId = parsedPlay.searchParams.get('class_id') || '';
+      const pdfId = parsedPlay.searchParams.get('pdf_id') || '';
+      const courseId = rawCourseId ? await resolveCourseId(rawCourseId) : '';
+
+      const tryResolvePdf = async (cid: string, includeClassId: boolean, useSessionAuth = false) => {
+        const q = new URLSearchParams({
+          type: 'pdf',
+          course_id: cid,
+          pdf_id: pdfId
+        });
+        if (includeClassId && classId) {
+          q.set('class_id', classId);
+        }
+        let headers: Record<string, string> = { ...UPSTREAM_HEADERS };
+        if (useSessionAuth && session) {
+          const auth = buildPlayHeadersAndParams(session);
+          headers = auth.headers;
+          for (const [k, v] of Object.entries(auth.extraParams)) {
+            q.set(k, v);
+          }
+        }
+        const r = await fetchWithTimeout(`${UPSTREAM_BASE}/play.php?${q.toString()}`, { headers }, 8000);
+        const j = (await r.json().catch(() => null)) as UpstreamPlayJson | null;
+        if (r.status === 401 || j?.state === 401) {
+          if (!useSessionAuth) {
+            expiredCourseMap.set(cid, Date.now());
+          }
+        }
+        const resolved = r.ok && (!j?.state || j.state === 200) ? String(j?.data?.url || j?.url || '').trim() : '';
+        return {
+          ok: Boolean(resolved),
+          status: j?.state || r.status,
+          msg: j?.msg || '',
+          resolved,
+          fileName: j?.data?.fileName || j?.fileName || '',
+          courseId: cid
+        };
       };
-      const resolved = resolveJson.data?.url || resolveJson.url || '';
-      if (!resolved) {
-        return res.status(404).send(resolveJson.msg || 'PDF link not available');
+
+      if (!pdfId || !courseId) {
+        const resolveRes = await fetchWithTimeout(rawUrl, { headers: UPSTREAM_HEADERS }, 8000);
+        if (!resolveRes.ok) {
+          return res.status(resolveRes.status).json({ error: `Failed to resolve PDF: ${resolveRes.statusText}` });
+        }
+        const resolveJson = (await resolveRes.json().catch(() => ({}))) as UpstreamPlayJson;
+        const resolved = resolveJson.data?.url || resolveJson.url || '';
+        if (!resolved) {
+          return res.status(404).json({ error: resolveJson.msg || 'PDF link not available' });
+        }
+        targetPdfUrl = resolved;
+        fileName = resolveJson.data?.fileName || resolveJson.fileName || fileName;
+      } else {
+        let winning = await tryResolvePdf(courseId, Boolean(classId), Boolean(session?.token));
+        if (!winning.ok && session?.token) {
+          winning = await tryResolvePdf(courseId, Boolean(classId), false);
+        }
+        if (!winning.ok && classId) {
+          const noClassAttempt = await tryResolvePdf(courseId, false, false);
+          if (noClassAttempt.ok) winning = noClassAttempt;
+        }
+        if (!winning.ok && rawCourseId && rawCourseId !== courseId) {
+          const alt = await tryResolvePdf(rawCourseId, Boolean(classId), false);
+          if (alt.ok) winning = alt;
+        }
+
+        if (!winning.ok && (winning.status === 401 || winning.status === 403 || winning.status === 404 || winning.status === 0)) {
+          const { priorityIds, catalogIds } = buildCandidateCoursePools(courseId, rawCourseId);
+          const probePdfInBatches = async (ids: string[], batchSize: number) => {
+            for (let i = 0; i < ids.length; i += batchSize) {
+              const chunk = ids.slice(i, i + batchSize);
+              const results = await Promise.all(
+                chunk.map(async (cid) => {
+                  const res1 = await tryResolvePdf(cid, Boolean(classId), false).catch(() => null);
+                  if (res1?.ok) return res1;
+                  if (classId && res1?.status === 404) {
+                    const res2 = await tryResolvePdf(cid, false, false).catch(() => null);
+                    if (res2?.ok) return res2;
+                  }
+                  return null;
+                })
+              );
+              const hit = results.find((r) => r && r.ok);
+              if (hit) return hit;
+            }
+            return null;
+          };
+
+          const priorityHit = await probePdfInBatches(priorityIds, 5);
+          if (priorityHit) {
+            winning = priorityHit;
+          } else {
+            const catalogHit = await probePdfInBatches(catalogIds, 8);
+            if (catalogHit) {
+              winning = catalogHit;
+            }
+          }
+        }
+
+        if (!winning.ok || !winning.resolved) {
+          const errStatus = winning.status === 401 || winning.status === 403 || winning.status === 404 ? winning.status : 502;
+          const errMsg =
+            winning.status === 401
+              ? 'Upstream token expired for this batch and no mirror PDF was found. Sign in with an enrolled Vidyagram account or try another note.'
+              : winning.msg || 'PDF link not available';
+          return res.status(errStatus).json({ error: errMsg });
+        }
+
+        if (winning.courseId !== courseId) {
+          recordWorkingAlias(courseId, winning.courseId);
+        }
+        targetPdfUrl = winning.resolved;
+        if (winning.fileName) fileName = winning.fileName;
       }
-      targetPdfUrl = resolved;
-      fileName = resolveJson.data?.fileName || resolveJson.fileName || fileName;
     }
 
-    const response = await fetch(targetPdfUrl, {
-      headers: {
-        'User-Agent': UPSTREAM_HEADERS['User-Agent'],
-        'Referer': `${UPSTREAM_BASE}/`
-      }
-    });
+    const response = await fetchWithTimeout(
+      targetPdfUrl,
+      {
+        headers: {
+          'User-Agent': UPSTREAM_HEADERS['User-Agent'],
+          'Referer': `${UPSTREAM_BASE}/`
+        }
+      },
+      25000
+    );
 
     if (!response.ok) {
-      return res.status(response.status).send(`Failed to fetch PDF: ${response.statusText}`);
+      return res.status(response.status).json({ error: `Failed to fetch PDF: ${response.statusText}` });
     }
 
     res.setHeader('Content-Type', 'application/pdf');
@@ -2277,7 +2602,7 @@ app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
   } catch (err: unknown) {
     const error = err as Error;
     console.error('Error in pdf proxy:', error.message);
-    res.status(500).send(`Error fetching PDF: ${error.message}`);
+    res.status(500).json({ error: `Error fetching PDF: ${error.message}` });
   }
 });
 

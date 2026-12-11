@@ -12,12 +12,14 @@ import {
   RotateCw,
   Maximize2,
   Minimize2,
-  AlertCircle
+  AlertCircle,
+  RefreshCw
 } from 'lucide-react';
 
 interface PdfViewerModalProps {
   pdfUrl: string;
   pdfTitle: string;
+  sessionId?: string;
   onClose: () => void;
 }
 
@@ -31,6 +33,7 @@ declare global {
 export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
   pdfUrl,
   pdfTitle,
+  sessionId,
   onClose
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -45,27 +48,59 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
   const [rotation, setRotation] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [useIframeFallback, setUseIframeFallback] = useState(false);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
 
   // Proxied URL for fetching binary data and for downloading
-  const proxiedUrl = `/api/pdf_proxy?url=${encodeURIComponent(pdfUrl)}`;
+  const proxiedUrl = `/api/pdf_proxy?url=${encodeURIComponent(pdfUrl)}${
+    sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ''
+  }`;
 
   // Load PDF via pdfjsLib
   useEffect(() => {
     let isCancelled = false;
+    let activeBlobUrl: string | null = null;
     setLoading(true);
     setError(null);
+    setPdfDoc(null);
+    setUseIframeFallback(false);
+    setBlobUrl(null);
 
     async function loadPdf() {
       try {
-        // Wait for pdfjsLib to be available
+        const headers: Record<string, string> = {};
+        if (sessionId) headers['X-Session-Id'] = sessionId;
+
+        const response = await fetch(proxiedUrl, { headers, cache: 'no-store' });
+        if (!response.ok) {
+          let errMsg = `Failed to load notes (${response.status})`;
+          try {
+            const ct = response.headers.get('content-type') || '';
+            if (ct.includes('application/json')) {
+              const errJson = (await response.json()) as { error?: string; msg?: string };
+              errMsg = errJson.error || errJson.msg || errMsg;
+            } else {
+              const errText = (await response.text()).trim();
+              if (errText && errText.length < 240) errMsg = errText;
+            }
+          } catch {}
+          throw new Error(errMsg);
+        }
+
+        const arrayBuffer = await response.arrayBuffer();
+        if (isCancelled) return;
+
+        // Wait briefly for pdfjsLib to be available
         let attempts = 0;
-        while (!window.pdfjsLib && attempts < 25) {
+        while (!window.pdfjsLib && attempts < 20) {
           await new Promise((r) => setTimeout(r, 100));
           attempts++;
         }
 
         if (!window.pdfjsLib) {
-          // Fall back to iframe if pdfjs library fails to load
+          const blob = new Blob([arrayBuffer], { type: 'application/pdf' });
+          activeBlobUrl = URL.createObjectURL(blob);
+          setBlobUrl(activeBlobUrl);
           setUseIframeFallback(true);
           setLoading(false);
           return;
@@ -74,31 +109,33 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
         window.pdfjsLib.GlobalWorkerOptions.workerSrc =
           'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 
-        // Fetch PDF arrayBuffer
-        const response = await fetch(proxiedUrl);
-        if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-        const arrayBuffer = await response.arrayBuffer();
+        try {
+          const loadingTask = window.pdfjsLib.getDocument({
+            data: new Uint8Array(arrayBuffer),
+            cMapUrl: 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/cmaps/',
+            cMapPacked: true
+          });
 
-        if (isCancelled) return;
+          const doc = await loadingTask.promise;
+          if (isCancelled) return;
 
-        const loadingTask = window.pdfjsLib.getDocument({
-          data: new Uint8Array(arrayBuffer),
-          cMapUrl: 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/cmaps/',
-          cMapPacked: true
-        });
-
-        const doc = await loadingTask.promise;
-        if (isCancelled) return;
-
-        setPdfDoc(doc);
-        setTotalPages(doc.numPages);
-        setCurrentPage(1);
-        setLoading(false);
+          setPdfDoc(doc);
+          setTotalPages(doc.numPages);
+          setCurrentPage(1);
+          setLoading(false);
+        } catch (pdfErr) {
+          if (isCancelled) return;
+          console.warn('PDF.js parse error, falling back to Blob iframe:', (pdfErr as Error).message);
+          const blob = new Blob([arrayBuffer], { type: 'application/pdf' });
+          activeBlobUrl = URL.createObjectURL(blob);
+          setBlobUrl(activeBlobUrl);
+          setUseIframeFallback(true);
+          setLoading(false);
+        }
       } catch (err: unknown) {
         if (isCancelled) return;
         const e = err as Error;
-        console.warn('PDF.js error, falling back to iframe/direct:', e.message);
-        setUseIframeFallback(true);
+        setError(e.message || 'Unable to open PDF notes.');
         setLoading(false);
       }
     }
@@ -107,8 +144,11 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
 
     return () => {
       isCancelled = true;
+      if (activeBlobUrl) {
+        URL.revokeObjectURL(activeBlobUrl);
+      }
     };
-  }, [proxiedUrl]);
+  }, [proxiedUrl, sessionId, retryNonce]);
 
   // Render current page onto canvas
   useEffect(() => {
@@ -307,7 +347,7 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
         )}
 
         {/* Reader Canvas Container */}
-        <div className="relative flex-1 bg-[#09050d] overflow-auto flex items-start justify-center p-2 sm:p-4">
+        <div className="relative flex-1 bg-[#09050d] overflow-auto flex items-start p-2 sm:p-4">
           {loading && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#09050d] z-10 text-stone-400">
               <Loader2 className="w-8 h-8 text-blue-500 animate-spin" />
@@ -315,32 +355,44 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
             </div>
           )}
 
-          {error && (
-            <div className="flex flex-col items-center justify-center p-8 text-center max-w-md my-auto">
-              <AlertCircle className="w-8 h-8 text-red-400 mb-2" />
-              <p className="text-white text-xs font-bold mb-3">{error}</p>
-              <button
-                onClick={() => setUseIframeFallback(true)}
-                className="px-4 py-2 bg-blue-600 text-white rounded-xl text-xs font-bold"
-              >
-                Try Direct Viewer
-              </button>
+          {error && !loading && (
+            <div className="flex flex-col items-center justify-center p-6 sm:p-8 text-center max-w-md m-auto bg-[#120b1d] border border-rose-500/30 rounded-3xl">
+              <AlertCircle className="w-10 h-10 text-rose-400 mb-3" />
+              <h3 className="text-white text-sm sm:text-base font-bold mb-1.5">Unable to Open Notes</h3>
+              <p className="text-stone-300 text-xs mb-5 leading-relaxed">{error}</p>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setRetryNonce((n) => n + 1)}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 bg-white/10 hover:bg-white/15 text-stone-200 rounded-xl text-xs font-bold transition-colors"
+                >
+                  Close
+                </button>
+              </div>
             </div>
           )}
 
-          {useIframeFallback ? (
-            /* Fallback embedded frame */
+          {!error && useIframeFallback && blobUrl ? (
+            /* Fallback embedded Blob frame */
             <iframe
-              src={`${proxiedUrl}#toolbar=1&navpanes=0`}
+              src={`${blobUrl}#toolbar=1&navpanes=0`}
               title={pdfTitle}
               className="w-full h-full border-0 rounded-xl"
             />
-          ) : (
+          ) : !error && !loading ? (
             /* Native HTML5 Canvas rendering */
-            <div className="shadow-2xl rounded-lg overflow-hidden border border-white/10 bg-white">
+            <div className="mx-auto shadow-2xl rounded-lg overflow-hidden border border-white/10 bg-white">
               <canvas ref={canvasRef} />
             </div>
-          )}
+          ) : null}
         </div>
       </div>
     </div>

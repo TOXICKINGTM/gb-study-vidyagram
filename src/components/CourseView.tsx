@@ -24,6 +24,7 @@ import { formatDuration, formatDateTime, TELEGRAM_URL } from '../utils/helpers.t
 interface CourseViewProps {
   batch: Batch;
   userId?: string;
+  sessionId?: string;
   onBackToHome: () => void;
   onPlayVideo: (videoItem: ContentItem, playlist: ContentItem[]) => void;
   onOpenPdf: (pdfUrl: string, title: string) => void;
@@ -34,6 +35,7 @@ type CourseTab = 'live' | 'content' | 'test';
 export const CourseView: React.FC<CourseViewProps> = ({
   batch,
   userId,
+  sessionId,
   onBackToHome,
   onPlayVideo,
   onOpenPdf
@@ -65,7 +67,10 @@ export const CourseView: React.FC<CourseViewProps> = ({
       });
       if (userId) params.set('user_id', userId);
 
-      const res = await fetch(`/api/folder_contents?${params.toString()}`);
+      const headers: Record<string, string> = {};
+      if (sessionId) headers['X-Session-Id'] = sessionId;
+
+      const res = await fetch(`/api/folder_contents?${params.toString()}`, { headers });
       if (!res.ok) throw new Error('Failed to load course contents');
       const json = await res.json();
 
@@ -83,14 +88,16 @@ export const CourseView: React.FC<CourseViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [batch.id, currentFolder.id, userId]);
+  }, [batch.id, currentFolder.id, userId, sessionId]);
 
   const fetchExtras = useCallback(async () => {
     setExtrasLoading(true);
     try {
       const params = new URLSearchParams({ course_id: String(batch.id) });
       if (userId) params.set('user_id', userId);
-      const res = await fetch(`/api/course_extras?${params.toString()}`);
+      const headers: Record<string, string> = {};
+      if (sessionId) headers['X-Session-Id'] = sessionId;
+      const res = await fetch(`/api/course_extras?${params.toString()}`, { headers });
       if (res.ok) {
         const data = (await res.json()) as CourseExtrasResponse;
         setExtras(data);
@@ -100,7 +107,7 @@ export const CourseView: React.FC<CourseViewProps> = ({
     } finally {
       setExtrasLoading(false);
     }
-  }, [batch.id, userId]);
+  }, [batch.id, userId, sessionId]);
 
   useEffect(() => {
     setNavigationStack([{ id: '-1', title: batch.title }]);

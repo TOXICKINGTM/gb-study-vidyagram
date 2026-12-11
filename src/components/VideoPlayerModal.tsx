@@ -17,7 +17,8 @@ import {
   ExternalLink,
   ChevronLeft,
   ChevronRight,
-  Tv
+  Tv,
+  RefreshCw
 } from 'lucide-react';
 import type { VideoDetails } from '../types.ts';
 
@@ -25,7 +26,9 @@ interface VideoPlayerModalProps {
   courseId: string | number;
   videoId: string;
   userId?: string;
+  sessionId?: string;
   videoTitle?: string;
+  fallbackPdfUrl?: string;
   onClose: () => void;
   onOpenPdf?: (url: string, title: string) => void;
   onNextVideo?: () => void;
@@ -51,7 +54,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   courseId,
   videoId,
   userId,
+  sessionId,
   videoTitle,
+  fallbackPdfUrl,
   onClose,
   onOpenPdf,
   onNextVideo,
@@ -82,7 +87,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [showControls, setShowControls] = useState(true);
   const [showSettingsMenu, setShowSettingsMenu] = useState(false);
 
-  const controlsTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const controlsTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Fetch video details
   useEffect(() => {
@@ -105,10 +111,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           video_id: String(videoId)
         });
         if (userId) q.set('user_id', userId);
-        const res = await fetch(`/api/video_details?${q.toString()}`);
+        const headers: Record<string, string> = {};
+        if (sessionId) headers['X-Session-Id'] = sessionId;
+
+        const res = await fetch(`/api/video_details?${q.toString()}`, { headers, cache: 'no-store' });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          throw new Error(data?.error || 'Failed to load lecture details from server');
+          throw new Error(data?.error || data?.msg || 'Failed to load lecture details from server');
         }
         if (isCancelled) return;
 
@@ -143,7 +152,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         hlsRef.current = null;
       }
     };
-  }, [courseId, videoId, userId]);
+  }, [courseId, videoId, userId, sessionId, retryNonce]);
 
   const ytVideoId =
     extractYoutubeIdClient(selectedQualityUrl) ||
@@ -353,7 +362,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   };
 
   const currentTitle = videoTitle || videoData?.title || 'Lecture Video';
-  const notesUrl = videoData?.decoded_pdf_link;
+  const notesUrl = videoData?.decoded_pdf_link || fallbackPdfUrl;
 
   return (
     <div
@@ -441,20 +450,28 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         )}
 
         {error && playerMode === 'native' && (
-          <div className="flex flex-col items-center gap-3 p-6 text-center max-w-md z-10 bg-white/5 border border-red-500/30 rounded-3xl">
-            <AlertCircle className="w-10 h-10 text-red-400" />
-            <p className="text-white font-bold">{error}</p>
+          <div className="flex flex-col items-center gap-3 p-6 text-center max-w-md z-10 bg-[#121017] border border-rose-500/30 rounded-3xl mx-4">
+            <AlertCircle className="w-10 h-10 text-rose-400" />
+            <p className="text-white font-bold text-sm sm:text-base">{error}</p>
+            <button
+              type="button"
+              onClick={() => setRetryNonce((n) => n + 1)}
+              className="px-5 py-2.5 bg-white hover:bg-zinc-100 text-[#07080c] rounded-xl text-xs font-bold inline-flex items-center gap-2 shadow-lg transition-transform active:scale-95"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry Stream</span>
+            </button>
             {videoData?.player_url ? (
               <button
                 onClick={() => setPlayerMode('iframe')}
-                className="mt-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-lg"
+                className="mt-1 px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-lg"
               >
                 <Tv className="w-4 h-4" />
                 Play in Cloud Web Player
               </button>
             ) : (
               <p className="text-xs text-stone-400">
-                This stream is currently processing or offline. You can read the class notes or try another lecture.
+                This stream may be processing or temporarily unavailable. You can check the class notes or try another lecture.
               </p>
             )}
           </div>
@@ -478,7 +495,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture"
             allowFullScreen
           />
-        ) : (
+        ) : !error ? (
           /* 3. Native HLS HTML5 Video Player */
           <video
             ref={videoRef}
@@ -486,10 +503,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             onTimeUpdate={handleTimeUpdate}
             onPlay={() => setIsPlaying(true)}
             onPause={() => setIsPlaying(false)}
+            onError={() => {
+              if (!loading && selectedQualityUrl && !error) {
+                setError('Unable to play video stream. Please retry.');
+              }
+            }}
             className="w-full h-full object-contain cursor-pointer"
             playsInline
           />
-        )}
+        ) : null}
       </div>
 
       {/* Bottom Controls Bar (Visible in Native mode) */}
